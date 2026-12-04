@@ -1,0 +1,44 @@
+{
+  "name": "dshm-token-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sync daily DSHM context usage aggregates to a personal private GitHub dashboard.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lang363/dshm-token-sync.git"
+  },
+  "type": "module",
+  "main": "./token-sync-plugin.mjs",
+  "exports": {
+    ".": "./token-sync-plugin.mjs",
+    "./client": "./client.js"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "token-sync-plugin.mjs",
+    "client.js",
+    "token-sync-controller.mjs",
+    "github.mjs",
+    "https.mjs",
+    "context-insights.mjs",
+    "context-insights-host.mjs",
+    "usage.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "0.2.3-alpha.3",
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

@@ -1,0 +1,91 @@
+import { Buffer } from 'node:buffer';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { createTokenSyncController, errorCode } from './token-sync-controller.mjs';
+
+export const name = 'dshm-token-sync';
+export const inject = ['connection', 'credentials'];
+const activeHomes = Symbol.for(`${name}.active-homes`);
+const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+const errorStatus = new Map([
+  ['INVALID_INPUT', 400], ['FORBIDDEN', 403], ['BUSY', 409], ['MIGRATION_REQUIRED', 409], ['NOT_ENABLED', 409],
+  ['REPOSITORY_LOCKED', 409], ['MISSING_CREDENTIAL', 422], ['NOT_PRIVATE_PERSONAL', 422], ['WRONG_BRANCH', 422],
+  ['AUTHENTICATION', 422], ['PERMISSION', 422], ['REPOSITORY_NOT_FOUND', 422],
+  ['RATE_LIMIT', 429], ['NETWORK', 502], ['BAD_RESPONSE', 502], ['STORAGE', 503],
+]);
+
+function newResponse(body, init) { return new Response(body, init); }
+
+export function isLocalSettingsRequest(request, mutating = false) {
+  // The host bridge's synthetic request URL is not the network authority. Its admitted
+  // Host header is retained; require a loopback Host and an exact Origin for writes.
+  const header = request.headers.get('host') ?? '';
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i.test(header)) return false;
+  try {
+    const host = new URL(`http://${header}`);
+    if (!localHosts.has(host.hostname)) return false;
+    const fetchSite = request.headers.get('sec-fetch-site');
+    if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
+    const raw = request.headers.get('origin');
+    if (!raw) return !mutating;
+    const origin = new URL(raw);
+    return raw === origin.origin && ['http:', 'https:'].includes(origin.protocol) &&
+      new URL(`${origin.protocol}//${header}`).origin === origin.origin;
+  } catch { return false; }
+}
+
+function validAction(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const keys = Object.keys(body);
+  if (body.action === 'sync' || body.action === 'pause') return keys.length === 1;
+  return body.action === 'connect' && typeof body.deviceLabel === 'string' && typeof body.repository === 'string' &&
+    keys.every(key => ['action', 'deviceLabel', 'repository', 'token'].includes(key)) &&
+    (body.token === undefined || typeof body.token === 'string');
+}
+
+export function settingsRoutes(controller, respond = newResponse) {
+  const json = (body, status = 200) => respond(JSON.stringify(body), { status, headers: {
+    'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+  } });
+  const denied = code => json({ ok: false, code }, errorStatus.get(code) ?? 503);
+  return [
+    { path: '/api/dshm-token-sync/status', methods: ['GET'], requestBody: 'buffered',
+      async fetch(request) {
+        if (!isLocalSettingsRequest(request)) return denied('FORBIDDEN');
+        try { return json({ ok: true, status: await controller.status() }); }
+        catch (error) { return denied(errorCode(error)); }
+      } },
+    { path: '/api/dshm-token-sync/action', methods: ['POST'], requestBody: 'buffered',
+      async fetch(request) {
+        if (!isLocalSettingsRequest(request, true) || request.headers.get('X-DSHM-Token-Sync') !== '1') return denied('FORBIDDEN');
+        if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '') ||
+            Number(request.headers.get('content-length')) > 2048) return denied('INVALID_INPUT');
+        let body;
+        try {
+          const raw = await request.text();
+          if (Buffer.byteLength(raw) > 2048) return denied('INVALID_INPUT');
+          body = JSON.parse(raw);
+          if (!validAction(body)) return denied('INVALID_INPUT');
+        } catch { return denied('INVALID_INPUT'); }
+        try { return json({ ok: true, status: await controller.run(body, request.signal) }); }
+        catch (error) { return denied(errorCode(error)); }
+      } },
+  ];
+}
+
+export function apply(ctx, config = {}) {
+  const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh');
+  if (!isAbsolute(home)) throw new Error('DSH_HOME must be absolute');
+  const folder = resolve(home, 'data', 'token-dashboard');
+  const controller = createTokenSyncController({ folder, connection: ctx.connection, credentials: ctx.credentials,
+    adoptExisting: config.adoptExisting === true });
+  ctx.effect(() => {
+    const active = globalThis[activeHomes] ??= new Set();
+    if (active.has(folder)) throw new Error('Token sync is already loaded on this Host');
+    active.add(folder);
+    void controller.start();
+    return async () => { try { await controller.close(); } finally { active.delete(folder); } };
+  });
+  // The DSHM Connection bridge admits, then dispatches exact routes only for the authenticated owner.
+  for (const route of settingsRoutes(controller)) ctx.connection.fetch.register(route);
+}
