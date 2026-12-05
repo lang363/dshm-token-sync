@@ -24,7 +24,8 @@
     "context-insights-host.mjs",
     "oauth.mjs",
     "usage.mjs",
-    "README.md"
+    "README.md",
+    "dashboard-template.b64"
   ],
   "engines": {
     "dsh": "0.2.3-alpha.3",
