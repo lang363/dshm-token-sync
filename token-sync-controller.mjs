@@ -3,20 +3,24 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { buildState, readLocalState } from './context-insights-host.mjs';
 import { readContextInsights } from './context-insights.mjs';
-import { createGitHubSyncClient } from './github.mjs';
+import { createGitHubDeployClient, createGitHubSyncClient } from './github.mjs';
 import { saveState } from './usage.mjs';
+import { fetchAccount, isOAuthToken, pollDeviceFlow, startDeviceFlow } from './oauth.mjs';
+import { zipFiles } from './build-dashboard-template.mjs';
 
 export const credentialRef = 'DSH_TOKEN_SYNC_PAT';
+export const oauthCredentialRef = 'DSH_TOKEN_SYNC_OAUTH';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const label = /^[\p{L}\p{N} ._()（）-]{1,32}$/u;
 const repositoryName = /^([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\/([A-Za-z0-9._-]{1,100})$/;
 const emptyCounts = () => ({ uploaded: 0, unchanged: 0, pending: 0, conflicts: 0 });
 const known = new Set(['INVALID_INPUT', 'BUSY', 'MISSING_CREDENTIAL', 'MIGRATION_REQUIRED', 'NOT_ENABLED',
   'REPOSITORY_LOCKED', 'NOT_PRIVATE_PERSONAL', 'WRONG_BRANCH', 'AUTHENTICATION', 'PERMISSION', 'RATE_LIMIT',
-  'NETWORK', 'BAD_RESPONSE', 'STORAGE']);
+  'NETWORK', 'BAD_RESPONSE', 'STORAGE', 'OAUTH_PENDING', 'OAUTH_EXPIRED', 'OAUTH_DENIED', 'DEPLOY_PARTIAL']);
 const stamp = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) && Number.isFinite(Date.parse(value));
 const validLabel = value => typeof value === 'string' && label.test(value) && !/^(?:github_pat_|gh[pousr]_|sk-)/i.test(value);
 const isRepositoryPAT = value => typeof value === 'string' && /^github_pat_[A-Za-z0-9_]{20,245}$/.exec(value)?.[0] === value;
+const isCredential = value => isRepositoryPAT(value) || isOAuthToken(value);
 
 export function normalizeRepository(value) {
   if (typeof value !== 'string' || value.length > 140) return null;
@@ -33,6 +37,8 @@ function clientOptions(repository, token) {
 
 export function errorCode(error) {
   if (error?.code === 'REPO_UNAVAILABLE') return 'REPOSITORY_NOT_FOUND';
+  if (error?.code === 'EXPIRED') return 'OAUTH_EXPIRED';
+  if (error?.code === 'ACCESS_DENIED') return 'OAUTH_DENIED';
   if (['CONTENTS_UNAVAILABLE', 'VALIDATION_FAILED'].includes(error?.code)) return 'PERMISSION';
   if (['UPSTREAM', 'CANCELLED', 'CONFLICT', 'REDIRECT'].includes(error?.code) || error?.name === 'AbortError') return 'NETWORK';
   return known.has(error?.code) ? error.code : 'STORAGE';
@@ -49,8 +55,12 @@ function checkSettings(raw) {
   if (raw === undefined) return null;
   const repository = normalizeRepository(raw?.repository);
   if (!raw || raw.version !== 1 || !repository || typeof raw.enabled !== 'boolean' ||
-    !uuid.test(raw.deviceId ?? '') || !validLabel(raw.deviceLabel) || Object.keys(raw).length !== 5) throw fail('STORAGE');
-  return { ...raw, repository };
+    !uuid.test(raw.deviceId ?? '') || !validLabel(raw.deviceLabel)) throw fail('STORAGE');
+  return {
+    ...raw, repository,
+    authMode: raw.authMode === 'oauth' || raw.authMode === 'pat' ? raw.authMode : undefined,
+    deployedAt: stamp(raw.deployedAt) ? raw.deployedAt : undefined,
+  };
 }
 
 function checkLedger(raw, { deviceId, repository }) {
@@ -75,11 +85,21 @@ async function historyReady(connection) {
     ['remaining', 'failed', 'unsupported', 'unreadable'].every(key => c[key] === 0);
 }
 
+const templatePath = new URL('./dashboard-template.json', import.meta.url);
+
+async function loadTemplate() {
+  const parsed = JSON.parse(await readFile(templatePath, 'utf8'));
+  if (!Array.isArray(parsed?.files) || parsed.files.length === 0 ||
+      parsed.files.some(file => typeof file?.path !== 'string' || typeof file?.content !== 'string')) {
+    throw fail('STORAGE');
+  }
+  return parsed.files;
+}
+
 const fingerprint = row => JSON.stringify([row.updatedAt, row.totalTokens, row.sessions, row.deviceLabel]);
 
 async function uploadChanged(snapshots, ledger, upload, persist, signal, max = 12) {
   const pending = snapshots.filter(row => ledger.sent[row.date] !== fingerprint(row));
-  // Today first, followed by the oldest historical dates, so an active day doesn't starve backfill.
   if (pending.length > 1) pending.unshift(pending.pop());
   let uploaded = 0, unchanged = 0, conflicts = 0;
   for (const row of pending.slice(0, max)) {
@@ -101,23 +121,39 @@ async function uploadChanged(snapshots, ledger, upload, persist, signal, max = 1
 
 // Keep I/O injectable so real routing and authorization are not used in offline tests.
 export function createTokenSyncController({ folder, connection, credentials, adoptExisting = false,
-  makeClient = createGitHubSyncClient, readDays = readContextInsights, checkCoverage = historyReady,
-  intervalMs = 5 * 60_000, now = Date.now, auto = true } = {}) {
+  makeClient = createGitHubSyncClient, makeDeployClient = createGitHubDeployClient, readDays = readContextInsights,
+  checkCoverage = historyReady, startFlow = startDeviceFlow, pollFlow = pollDeviceFlow,
+  templateFiles = loadTemplate, intervalMs = 5 * 60_000, now = Date.now, auto = true,
+  clientId } = {}) {
   const configFile = join(folder, 'token-sync-settings.json');
   const stateFile = join(folder, 'context-insights-state.json');
-  // Never reuse or overwrite an unbound acknowledgement from the legacy writer.
   const ledgerFile = join(folder, 'token-sync-github-ack.json');
   const legacyLedgerFile = join(folder, 'context-insights-github-ack.json');
   const lifetime = new AbortController();
   let settings, original, ledger, timer, task, cycle, action, initialization;
   let phase = 'setup', checkedAt = null, counts = emptyCounts(), detail = null, nextTry = 0;
+  let oauth = null, account = null, deviceCache = { at: 0, items: [] };
   const currentStamp = () => new Date(now()).toISOString();
 
+  async function credential(ref) {
+    try {
+      const hit = await credentials.resolve(ref);
+      return hit?.source === 'file' && typeof hit.value === 'string' ? hit.value : undefined;
+    } catch { return undefined; }
+  }
+
   async function getToken() {
-    if (!settings) return undefined; // First pairing always needs a new, explicitly supplied token.
-    const found = await credentials.resolve(credentialRef);
-    if (found?.source === 'file' && isRepositoryPAT(found.value)) return found.value;
-    return undefined;
+    const oauthToken = await credential(oauthCredentialRef);
+    if (isOAuthToken(oauthToken)) return oauthToken;
+    if (!settings) return undefined;
+    const pat = await credential(credentialRef);
+    return isRepositoryPAT(pat) ? pat : undefined;
+  }
+
+  async function getAuthMode() {
+    if (isOAuthToken(await credential(oauthCredentialRef))) return 'oauth';
+    if (isRepositoryPAT(await credential(credentialRef))) return 'pat';
+    return null;
   }
 
   function start() {
@@ -196,13 +232,110 @@ export function createTokenSyncController({ folder, connection, credentials, ado
     await task;
   }
 
+  async function listDevices(token) {
+    if (!settings?.repository) return [];
+    if (now() - deviceCache.at < 60_000) return deviceCache.items;
+    try {
+      const client = makeDeployClient(clientOptions(settings.repository, token));
+      const root = await client.getContents({ path: 'usage' });
+      const items = [];
+      for (const entry of (Array.isArray(root) ? root : []).filter(row => row.type === 'dir').slice(0, 8)) {
+        const files = await client.getContents({ path: `usage/${entry.name}` });
+        const dates = (Array.isArray(files) ? files : [])
+          .map(row => row.name?.replace(/\.json$/, '')).filter(name => /^\d{4}-\d{2}-\d{2}$/.test(name)).sort();
+        if (dates.length) items.push({ deviceId: entry.name, latestDate: dates.at(-1), days: dates.length });
+      }
+      deviceCache = { at: now(), items };
+      return items;
+    } catch { return deviceCache.items; }
+  }
+
   async function status() {
     await start();
-    const hasCredential = Boolean(await getToken());
-    return { repository: settings?.repository ?? null, enabled: settings?.enabled === true, hasCredential,
+    const authMode = await getAuthMode();
+    const token = await getToken();
+    return {
+      repository: settings?.repository ?? null, enabled: settings?.enabled === true, hasCredential: Boolean(token),
+      authMode: authMode ?? settings?.authMode ?? null, account: account?.login ?? null,
+      oauth: oauth ? {
+        pending: oauth.status === 'pending', userCode: oauth.userCode, verificationUri: oauth.verificationUri,
+        expiresAt: new Date(oauth.startedAt + oauth.expiresIn * 1000).toISOString(), interval: oauth.interval,
+      } : null,
       deviceId: settings?.deviceId ?? original?.deviceId ?? null,
       deviceLabel: settings?.deviceLabel ?? original?.snapshots.at(-1)?.deviceLabel ?? null,
-      phase, checkedAt, lastSuccessAt: ledger?.lastSuccessAt ?? null, counts: { ...counts }, code: detail };
+      phase, checkedAt, lastSuccessAt: ledger?.lastSuccessAt ?? null, counts: { ...counts }, code: detail,
+      deployedAt: settings?.deployedAt ?? null, devices: await listDevices(token),
+    };
+  }
+
+  async function deploy(input, signal, token) {
+    const repository = normalizeRepository(input.repository);
+    if (!repository) throw fail('INVALID_INPUT');
+    if (settings && repository !== settings.repository) throw fail('REPOSITORY_LOCKED');
+    const deviceLabel = typeof input.deviceLabel === 'string' ? input.deviceLabel.trim() : '';
+    if (!validLabel(deviceLabel)) throw fail('INVALID_INPUT');
+    const client = makeDeployClient(clientOptions(repository, token));
+    let metadata = await client.getRepo({ signal });
+    let created = false;
+    if (!metadata) {
+      await client.createRepository({ signal });
+      created = true;
+      for (let attempt = 0; attempt < 12 && !metadata; attempt++) {
+        signal.throwIfAborted();
+        metadata = await client.getRepo({ signal });
+        if (!metadata) await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      if (!metadata) throw fail('REPOSITORY_NOT_FOUND');
+    }
+    if (metadata.private !== true || metadata.owner?.type !== 'User' ||
+        String(metadata.owner?.login).toLowerCase() !== repository.split('/')[0]) throw fail('NOT_PRIVATE_PERSONAL');
+    const branch = metadata.default_branch || 'main';
+    let sha = await client.getBranch({ branch, signal });
+    for (let attempt = 0; attempt < 12 && !sha; attempt++) {
+      signal.throwIfAborted();
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      sha = await client.getBranch({ branch, signal });
+    }
+    if (!sha) throw fail('WRONG_BRANCH');
+
+    const files = await templateFiles();
+    const workflow = files.find(file => file.path === '.github/workflows/dashboard.yml');
+    const rest = files.filter(file => file.path !== '.github/workflows/dashboard.yml');
+    const failed = [];
+    // Commit the renderer first, then the workflow, so a workflow-scope denial
+    // leaves a usable repository instead of an empty action.
+    for (const file of [...rest, workflow].filter(Boolean)) {
+      try {
+        await client.putFile({ path: file.path, content: file.content, branch,
+          message: `Deploy token dashboard: ${file.path}`, signal });
+      } catch (error) {
+        if (file === workflow && ['PERMISSION', 'AUTHENTICATION', 'VALIDATION_FAILED'].includes(errorCode(error))) {
+          failed.push({ path: file.path, reason: 'WORKFLOW_SCOPE' });
+          continue;
+        }
+        throw error;
+      }
+    }
+    let workflowTriggered = false;
+    if (!failed.length) {
+      try {
+        await client.triggerWorkflow({ branch, signal });
+        workflowTriggered = true;
+      } catch { /* The push itself also triggers the workflow. */ }
+    }
+    const deviceId = settings?.deviceId ?? original?.deviceId ?? randomUUID();
+    const authMode = isOAuthToken(token) ? 'oauth' : 'pat';
+    const candidate = {
+      version: 1, repository, enabled: true, deviceId, deviceLabel,
+      authMode, deployedAt: currentStamp(),
+    };
+    await saveState(configFile, candidate);
+    settings = candidate;
+    ledger ??= { deviceId, repository, sent: {} };
+    nextTry = 0;
+    phase = 'checking'; detail = null;
+    if (auto) kick();
+    return { created, branch, files: files.length - failed.length, workflowTriggered, failed };
   }
 
   async function perform(input, requestSignal) {
@@ -224,13 +357,47 @@ export function createTokenSyncController({ folder, connection, credentials, ado
         } catch (error) { schedule(); throw error; }
         phase = 'paused'; detail = null;
       }
+    } else if (kind === 'oauth-start') {
+      oauth = { ...await startFlow({ clientId: clientId ?? input.clientId, signal }), status: 'pending' };
+      phase = 'oauth-waiting';
+    } else if (kind === 'oauth-poll') {
+      if (!oauth || oauth.status !== 'pending') throw fail('OAUTH_EXPIRED');
+      if (now() > oauth.startedAt + oauth.expiresIn * 1000) {
+        oauth = null;
+        phase = 'setup';
+        throw fail('OAUTH_EXPIRED');
+      }
+      let result;
+      try {
+        result = await pollFlow({ clientId: oauth.clientId, deviceCode: oauth.deviceCode, signal });
+      } catch (error) {
+        if (error?.code === 'EXPIRED') { oauth = null; phase = 'setup'; throw fail('OAUTH_EXPIRED'); }
+        if (error?.code === 'ACCESS_DENIED') { oauth = null; phase = 'setup'; throw fail('OAUTH_DENIED'); }
+        throw error;
+      }
+      if (result.status === 'pending') return status();
+      if (result.status === 'slow_down') { oauth.interval = result.interval ?? 10; return status(); }
+      if (result.status !== 'success') throw fail('OAUTH_PENDING');
+      await credentials.set(oauthCredentialRef, result.token);
+      account = await fetchAccount(result.token, signal).catch(() => null);
+      oauth = { ...oauth, status: 'success', scope: result.scope };
+      phase = settings?.enabled ? 'checking' : 'setup';
+      if (settings?.enabled && auto) kick();
+    } else if (kind === 'oauth-cancel') {
+      oauth = null;
+      if (phase === 'oauth-waiting') phase = 'setup';
+    } else if (kind === 'logout') {
+      await credentials.unset(oauthCredentialRef);
+      oauth = null;
+      if (settings) { await halt(); const next = { ...settings, enabled: false }; await saveState(configFile, next); settings = next; }
+      phase = 'paused';
     } else if (kind === 'connect') {
       if (!settings && original && !adoptExisting) throw fail('MIGRATION_REQUIRED');
       const repository = normalizeRepository(input.repository);
       if (!repository) throw fail('INVALID_INPUT');
       if (settings && repository !== settings.repository) throw fail('REPOSITORY_LOCKED');
       const deviceLabel = typeof input.deviceLabel === 'string' ? input.deviceLabel.trim() : '';
-      if (!validLabel(deviceLabel) || (input.token !== undefined && !isRepositoryPAT(input.token))) throw fail('INVALID_INPUT');
+      if (!validLabel(deviceLabel) || (input.token !== undefined && !isCredential(input.token))) throw fail('INVALID_INPUT');
       const token = input.token ?? await getToken();
       if (!token) throw fail('MISSING_CREDENTIAL');
       await makeClient(clientOptions(repository, token)).checkRepository({ signal });
@@ -239,8 +406,14 @@ export function createTokenSyncController({ folder, connection, credentials, ado
       try {
         signal.throwIfAborted();
         const deviceId = settings?.deviceId ?? original?.deviceId ?? randomUUID();
-        if (input.token !== undefined) await credentials.set(credentialRef, token);
-        const candidate = { version: 1, repository, enabled: true, deviceId, deviceLabel };
+        if (input.token !== undefined) {
+          if (isOAuthToken(input.token)) await credentials.set(oauthCredentialRef, input.token);
+          else await credentials.set(credentialRef, input.token);
+        }
+        const candidate = {
+          version: 1, repository, enabled: true, deviceId, deviceLabel,
+          authMode: isOAuthToken(token) ? 'oauth' : 'pat',
+        };
         await saveState(configFile, candidate);
         settings = candidate;
         ledger ??= { deviceId, repository, sent: {} };
@@ -248,6 +421,11 @@ export function createTokenSyncController({ folder, connection, credentials, ado
         phase = 'checking'; detail = null;
       } catch (error) { schedule(); throw error; }
       if (auto) kick();
+    } else if (kind === 'deploy') {
+      const token = input.token ?? await getToken();
+      if (!token) throw fail('MISSING_CREDENTIAL');
+      const result = await deploy(input, signal, token);
+      return { ...await status(), deploy: result };
     } else throw fail('INVALID_INPUT');
     return status();
   }
@@ -266,5 +444,7 @@ export function createTokenSyncController({ folder, connection, credentials, ado
     await action?.catch(() => {});
   }
 
-  return { start, status, run, close, checkOnce: async () => { await start(); await kick(); } };
+  async function templateZip() { return zipFiles(await templateFiles()); }
+
+  return { start, status, run, close, templateZip, checkOnce: async () => { await start(); await kick(); } };
 }
