@@ -341,3 +341,105 @@ export function createGitHubSyncClient(config = {}) {
   }
   return { upload, checkRepository };
 }
+
+/**
+ * One-touch deployment client: create a private repository, commit the starter
+ * files, and optionally dispatch the dashboard workflow. The same credential
+ * that authorizes uploads drives deployment.
+ */
+export function createGitHubDeployClient(config = {}) {
+  if (!config || typeof config !== 'object') throw failure('INVALID_CONFIG');
+  const { owner, repo, token, fetchImpl = fetchGitHub } = config;
+  if (typeof owner !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner)
+      || typeof repo !== 'string' || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === '.' || repo === '..'
+      || typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token) || /\s/.test(token)
+      || typeof fetchImpl !== 'function') throw failure('INVALID_CONFIG');
+  const repoUrl = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  async function request(url, { method = 'GET', signal, payload, allowNotFound = false } = {}) {
+    if (signal?.aborted) throw failure('CANCELLED');
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, TIMEOUT_MS);
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method,
+        redirect: 'manual',
+        signal: controller.signal,
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          ...(payload ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+      });
+      if (signal?.aborted) throw failure('CANCELLED');
+      const status = response?.status;
+      if (!Number.isSafeInteger(status) || status < 0 || status > 599) throw failure('BAD_RESPONSE');
+      if (response.redirected || status >= 300 && status < 400) throw failure('REDIRECT');
+      if (status === 200 || status === 201) {
+        try { return await response.json(); }
+        catch { throw failure('BAD_RESPONSE', { status }); }
+      }
+      if (status === 404 && allowNotFound) return null;
+      if (status === 401) throw failure('AUTHENTICATION', { status });
+      if (status === 403) throw failure('PERMISSION', { status });
+      if (status === 409) throw failure('CONFLICT', { status, retryable: true });
+      if (status === 422) throw failure('VALIDATION_FAILED', { status });
+      if (status === 429) throw failure('RATE_LIMIT', { status, retryable: true, retryAfterMs: 60_000 });
+      if (status >= 500) throw failure('UPSTREAM', { status, retryable: true });
+      throw failure('HTTP_ERROR', { status });
+    } catch (error) {
+      if (signal?.aborted) throw failure('CANCELLED');
+      if (error instanceof GitHubUploadError) throw error;
+      throw failure('NETWORK', { retryable: true });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      try { if (!response?.bodyUsed) response?.body?.cancel?.()?.catch(() => {}); }
+      catch { /* Releasing the response must not mask an outcome. */ }
+    }
+  }
+
+  async function getRepo({ signal } = {}) {
+    return request(repoUrl, { signal, allowNotFound: true });
+  }
+
+  async function createRepository({ name = repo, description = 'Private usage dashboard', signal } = {}) {
+    return request(`${API}/user/repos`, {
+      method: 'POST', signal, payload: { name, description, private: true, auto_init: true },
+    });
+  }
+
+  async function getBranch({ branch = 'main', signal } = {}) {
+    const data = await request(`${repoUrl}/git/ref/heads/${encodeURIComponent(branch)}`, { signal, allowNotFound: true });
+    return data?.object?.sha ?? null;
+  }
+
+  async function putFile({ path, content, message, branch = 'main', sha, signal } = {}) {
+    const encoded = path.split('/').map(part => encodeURIComponent(part)).join('/');
+    let parent = sha;
+    if (parent === undefined) {
+      const existing = await request(`${repoUrl}/contents/${encoded}?ref=${encodeURIComponent(branch)}`,
+        { signal, allowNotFound: true });
+      if (existing?.type === 'file' && typeof existing.sha === 'string') parent = existing.sha;
+    }
+    return request(`${repoUrl}/contents/${encoded}`, {
+      method: 'PUT', signal, payload: {
+        message, branch, content: Buffer.from(content, 'utf8').toString('base64'), ...(parent ? { sha: parent } : {}),
+      },
+    });
+  }
+
+  async function triggerWorkflow({ workflow = 'dashboard.yml', branch = 'main', signal } = {}) {
+    return request(`${repoUrl}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, {
+      method: 'POST', signal, payload: { ref: branch },
+    });
+  }
+
+  return { getRepo, createRepository, getBranch, putFile, triggerWorkflow };
+}
