@@ -1,4 +1,6 @@
+import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { buildState, readLocalState } from './context-insights-host.mjs';
@@ -85,10 +87,11 @@ async function historyReady(connection) {
     ['remaining', 'failed', 'unsupported', 'unreadable'].every(key => c[key] === 0);
 }
 
-const templatePath = new URL('./dashboard-template.json', import.meta.url);
+const templatePath = new URL('./dashboard-template.b64', import.meta.url);
 
 async function loadTemplate() {
-  const parsed = JSON.parse(await readFile(templatePath, 'utf8'));
+  const encoded = (await readFile(templatePath, 'utf8')).replace(/\s+/g, '');
+  const parsed = JSON.parse(gunzipSync(Buffer.from(encoded, 'base64')).toString('utf8'));
   if (!Array.isArray(parsed?.files) || parsed.files.length === 0 ||
       parsed.files.some(file => typeof file?.path !== 'string' || typeof file?.content !== 'string')) {
     throw fail('STORAGE');
