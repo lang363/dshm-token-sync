@@ -24,6 +24,7 @@
     "context-insights-host.mjs",
     "oauth.mjs",
     "usage.mjs",
+    "build-dashboard-template.mjs",
     "README.md",
     "dashboard-template.b64"
   ],
