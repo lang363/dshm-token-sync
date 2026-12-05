@@ -7,10 +7,12 @@ export const name = 'dshm-token-sync';
 export const inject = ['connection', 'credentials'];
 const activeHomes = Symbol.for(`${name}.active-homes`);
 const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+const MAX_BODY = 8192;
 const errorStatus = new Map([
   ['INVALID_INPUT', 400], ['FORBIDDEN', 403], ['BUSY', 409], ['MIGRATION_REQUIRED', 409], ['NOT_ENABLED', 409],
-  ['REPOSITORY_LOCKED', 409], ['MISSING_CREDENTIAL', 422], ['NOT_PRIVATE_PERSONAL', 422], ['WRONG_BRANCH', 422],
-  ['AUTHENTICATION', 422], ['PERMISSION', 422], ['REPOSITORY_NOT_FOUND', 422],
+  ['REPOSITORY_LOCKED', 409], ['OAUTH_PENDING', 409], ['MISSING_CREDENTIAL', 422], ['NOT_PRIVATE_PERSONAL', 422],
+  ['WRONG_BRANCH', 422], ['AUTHENTICATION', 422], ['PERMISSION', 422], ['REPOSITORY_NOT_FOUND', 422],
+  ['OAUTH_EXPIRED', 410], ['OAUTH_DENIED', 403], ['DEPLOY_PARTIAL', 207],
   ['RATE_LIMIT', 429], ['NETWORK', 502], ['BAD_RESPONSE', 502], ['STORAGE', 503],
 ]);
 
@@ -37,17 +39,27 @@ export function isLocalSettingsRequest(request, mutating = false) {
 function validAction(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   const keys = Object.keys(body);
-  if (body.action === 'sync' || body.action === 'pause') return keys.length === 1;
-  return body.action === 'connect' && typeof body.deviceLabel === 'string' && typeof body.repository === 'string' &&
-    keys.every(key => ['action', 'deviceLabel', 'repository', 'token'].includes(key)) &&
-    (body.token === undefined || typeof body.token === 'string');
+  if (['sync', 'pause', 'oauth-start', 'oauth-poll', 'oauth-cancel', 'logout'].includes(body.action)) {
+    return keys.length === 1;
+  }
+  if (body.action === 'connect') {
+    return typeof body.deviceLabel === 'string' && typeof body.repository === 'string' &&
+      keys.every(key => ['action', 'deviceLabel', 'repository', 'token'].includes(key)) &&
+      (body.token === undefined || typeof body.token === 'string');
+  }
+  if (body.action === 'deploy') {
+    return typeof body.deviceLabel === 'string' && typeof body.repository === 'string' &&
+      keys.every(key => ['action', 'deviceLabel', 'repository', 'token'].includes(key)) &&
+      (body.token === undefined || typeof body.token === 'string');
+  }
+  return false;
 }
 
 export function settingsRoutes(controller, respond = newResponse) {
   const json = (body, status = 200) => respond(JSON.stringify(body), { status, headers: {
     'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
   } });
-  const denied = code => json({ ok: false, code }, errorStatus.get(code) ?? 503);
+  const denied = (code, extra) => json({ ok: false, code, ...extra }, errorStatus.get(code) ?? 503);
   return [
     { path: '/api/dshm-token-sync/status', methods: ['GET'], requestBody: 'buffered',
       async fetch(request) {
@@ -59,16 +71,21 @@ export function settingsRoutes(controller, respond = newResponse) {
       async fetch(request) {
         if (!isLocalSettingsRequest(request, true) || request.headers.get('X-DSHM-Token-Sync') !== '1') return denied('FORBIDDEN');
         if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '') ||
-            Number(request.headers.get('content-length')) > 2048) return denied('INVALID_INPUT');
+            Number(request.headers.get('content-length')) > MAX_BODY) return denied('INVALID_INPUT');
         let body;
         try {
           const raw = await request.text();
-          if (Buffer.byteLength(raw) > 2048) return denied('INVALID_INPUT');
+          if (Buffer.byteLength(raw) > MAX_BODY) return denied('INVALID_INPUT');
           body = JSON.parse(raw);
           if (!validAction(body)) return denied('INVALID_INPUT');
         } catch { return denied('INVALID_INPUT'); }
-        try { return json({ ok: true, status: await controller.run(body, request.signal) }); }
-        catch (error) { return denied(errorCode(error)); }
+        try {
+          const status = await controller.run(body, request.signal);
+          return json({ ok: true, status });
+        } catch (error) {
+          const code = errorCode(error);
+          return denied(code);
+        }
       } },
   ];
 }
@@ -78,7 +95,7 @@ export function apply(ctx, config = {}) {
   if (!isAbsolute(home)) throw new Error('DSH_HOME must be absolute');
   const folder = resolve(home, 'data', 'token-dashboard');
   const controller = createTokenSyncController({ folder, connection: ctx.connection, credentials: ctx.credentials,
-    adoptExisting: config.adoptExisting === true });
+    adoptExisting: config.adoptExisting === true, clientId: config.oauthClientId });
   ctx.effect(() => {
     const active = globalThis[activeHomes] ??= new Set();
     if (active.has(folder)) throw new Error('Token sync is already loaded on this Host');

@@ -1,8 +1,8 @@
 {
   "name": "dshm-token-sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Sync daily DSHM context usage aggregates to a personal private GitHub dashboard.",
+  "description": "One-touch GitHub login, private dashboard deployment, and daily DSHM usage sync.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/lang363/dshm-token-sync.git"
@@ -22,6 +22,7 @@
     "https.mjs",
     "context-insights.mjs",
     "context-insights-host.mjs",
+    "oauth.mjs",
     "usage.mjs",
     "README.md"
   ],
