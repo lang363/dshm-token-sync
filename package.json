@@ -1,41 +1,27 @@
 {
   "name": "dshm-token-sync",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "private": true,
-  "description": "One-touch GitHub login, private dashboard deployment, and daily DSHM usage sync.",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/lang363/dshm-token-sync.git"
-  },
+  "description": "Sync DSH context usage to a private GitHub dashboard.",
   "type": "module",
-  "main": "./token-sync-plugin.mjs",
+  "main": "./src/index.mjs",
   "exports": {
-    ".": "./token-sync-plugin.mjs",
-    "./client": "./client.js"
+    ".": "./src/index.mjs",
+    "./client": "./client/index.js"
   },
   "files": [
     "cordis.patch.yml",
-    "token-sync-plugin.mjs",
-    "client.js",
-    "token-sync-controller.mjs",
-    "github.mjs",
-    "https.mjs",
-    "context-insights.mjs",
-    "context-insights-host.mjs",
-    "oauth.mjs",
-    "usage.mjs",
-    "build-dashboard-template.mjs",
-    "README.md",
-    "dashboard-template.b64"
+    "src",
+    "client",
+    "template.b64",
+    "README.md"
   ],
   "engines": {
     "dsh": "0.2.3-alpha.3",
     "node": ">=22"
   },
   "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
+    "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
       "inject": [
