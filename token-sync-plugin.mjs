@@ -19,8 +19,6 @@ const errorStatus = new Map([
 function newResponse(body, init) { return new Response(body, init); }
 
 export function isLocalSettingsRequest(request, mutating = false) {
-  // The host bridge's synthetic request URL is not the network authority. Its admitted
-  // Host header is retained; require a loopback Host and an exact Origin for writes.
   const header = request.headers.get('host') ?? '';
   if (!/^(localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i.test(header)) return false;
   try {
@@ -39,7 +37,7 @@ export function isLocalSettingsRequest(request, mutating = false) {
 function validAction(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   const keys = Object.keys(body);
-  if (['sync', 'pause', 'oauth-start', 'oauth-poll', 'oauth-cancel', 'logout'].includes(body.action)) {
+  if (['sync', 'pause', 'resume', 'oauth-start', 'oauth-poll', 'oauth-cancel', 'logout'].includes(body.action)) {
     return keys.length === 1;
   }
   if (body.action === 'connect') {
@@ -66,6 +64,16 @@ export function settingsRoutes(controller, respond = newResponse) {
         if (!isLocalSettingsRequest(request)) return denied('FORBIDDEN');
         try { return json({ ok: true, status: await controller.status() }); }
         catch (error) { return denied(errorCode(error)); }
+      } },
+    { path: '/api/dshm-token-sync/template', methods: ['GET'], requestBody: 'buffered',
+      async fetch(request) {
+        if (!isLocalSettingsRequest(request)) return denied('FORBIDDEN');
+        try {
+          return respond(await controller.templateZip(), { status: 200, headers: {
+            'Content-Type': 'application/zip', 'Cache-Control': 'no-store',
+            'Content-Disposition': 'attachment; filename="dshm-token-dashboard-starter.zip"',
+          } });
+        } catch { return denied('STORAGE'); }
       } },
     { path: '/api/dshm-token-sync/action', methods: ['POST'], requestBody: 'buffered',
       async fetch(request) {
@@ -103,6 +111,5 @@ export function apply(ctx, config = {}) {
     void controller.start();
     return async () => { try { await controller.close(); } finally { active.delete(folder); } };
   });
-  // The DSHM Connection bridge admits, then dispatches exact routes only for the authenticated owner.
   for (const route of settingsRoutes(controller)) ctx.connection.fetch.register(route);
 }

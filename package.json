@@ -1,6 +1,6 @@
 {
   "name": "dshm-token-sync",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "One-touch GitHub login, private dashboard deployment, and daily DSHM usage sync.",
   "repository": {

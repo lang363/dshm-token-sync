@@ -33,7 +33,6 @@ export function normalizeRepository(value) {
 
 function clientOptions(repository, token) {
   const [owner, repo] = repository.split('/');
-  // With no branch override, the client checks and uses GitHub's current default.
   return { owner, repo, token };
 }
 
@@ -122,7 +121,6 @@ async function uploadChanged(snapshots, ledger, upload, persist, signal, max = 1
   return { uploaded, unchanged, conflicts, pending: pending.length - uploaded - unchanged };
 }
 
-// Keep I/O injectable so real routing and authorization are not used in offline tests.
 export function createTokenSyncController({ folder, connection, credentials, adoptExisting = false,
   makeClient = createGitHubSyncClient, makeDeployClient = createGitHubDeployClient, readDays = readContextInsights,
   checkCoverage = historyReady, startFlow = startDeviceFlow, pollFlow = pollDeviceFlow,
@@ -305,8 +303,6 @@ export function createTokenSyncController({ folder, connection, credentials, ado
     const workflow = files.find(file => file.path === '.github/workflows/dashboard.yml');
     const rest = files.filter(file => file.path !== '.github/workflows/dashboard.yml');
     const failed = [];
-    // Commit the renderer first, then the workflow, so a workflow-scope denial
-    // leaves a usable repository instead of an empty action.
     for (const file of [...rest, workflow].filter(Boolean)) {
       try {
         await client.putFile({ path: file.path, content: file.content, branch,
@@ -321,16 +317,13 @@ export function createTokenSyncController({ folder, connection, credentials, ado
     }
     let workflowTriggered = false;
     if (!failed.length) {
-      try {
-        await client.triggerWorkflow({ branch, signal });
-        workflowTriggered = true;
-      } catch { /* The push itself also triggers the workflow. */ }
+      try { await client.triggerWorkflow({ branch, signal }); workflowTriggered = true; }
+      catch { /* The push itself also triggers the workflow. */ }
     }
     const deviceId = settings?.deviceId ?? original?.deviceId ?? randomUUID();
-    const authMode = isOAuthToken(token) ? 'oauth' : 'pat';
     const candidate = {
       version: 1, repository, enabled: true, deviceId, deviceLabel,
-      authMode, deployedAt: currentStamp(),
+      authMode: isOAuthToken(token) ? 'oauth' : 'pat', deployedAt: currentStamp(),
     };
     await saveState(configFile, candidate);
     settings = candidate;
@@ -360,6 +353,19 @@ export function createTokenSyncController({ folder, connection, credentials, ado
         } catch (error) { schedule(); throw error; }
         phase = 'paused'; detail = null;
       }
+    } else if (kind === 'resume') {
+      if (!settings) throw fail('NOT_ENABLED');
+      const token = await getToken();
+      if (!token) throw fail('MISSING_CREDENTIAL');
+      await halt();
+      try {
+        const next = { ...settings, enabled: true };
+        await saveState(configFile, next);
+        settings = next;
+      } catch (error) { schedule(); throw error; }
+      nextTry = 0;
+      phase = 'checking'; detail = null;
+      if (auto) kick();
     } else if (kind === 'oauth-start') {
       oauth = { ...await startFlow({ clientId: clientId ?? input.clientId, signal }), status: 'pending' };
       phase = 'oauth-waiting';
