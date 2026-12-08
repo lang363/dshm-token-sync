@@ -43,6 +43,7 @@ window.__ModuleLoader__.load({
     const messages = {
       connect: '正在验证连接…', pause: '正在暂停…', sync: '正在请求同步…',
       deploy: '正在创建仓库并部署看板…', 'oauth-start': '正在获取登录码…', 'oauth-poll': '正在确认授权…',
+      resume: '正在恢复同步…',
     };
     const lookup = (labels, key, fallback) => typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : fallback;
     const link = (href, title) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, title);
@@ -97,6 +98,7 @@ window.__ModuleLoader__.load({
         return `看板部署完成：写入 ${count(state.deploy.files)} 个文件${state.deploy.created ? '，并新建了私有仓库' : ''}。`;
       }
       if (action === 'connect' && state.enabled) return '本机已开启同步。GitHub 写入是否成功，请查看下方记录。';
+      if (action === 'resume' && state.enabled) return '本机已恢复自动同步。';
       if (action === 'pause' && !state.enabled) return '本机已暂停自动同步。';
       if (action === 'sync') return '本机已收到手动同步请求。请查看下方状态确认结果。';
       if (action === 'oauth-start' && state.oauth?.pending) return '已生成登录码，请在 GitHub 页面完成授权。';
@@ -322,7 +324,7 @@ window.__ModuleLoader__.load({
                   paired && button('立即同步', () => { void request(runtime.current, { action: 'sync' }); }, controlsDisabled || !status.enabled),
                   paired && button(status.enabled ? '暂停同步' : '恢复同步', () => {
                     if (password.current) password.current.value = '';
-                    void request(runtime.current, { action: status.enabled ? 'pause' : 'sync' });
+                    void request(runtime.current, { action: status.enabled ? 'pause' : 'resume' });
                   }, controlsDisabled),
                   paired && button(editing ? '收起设置' : '编辑连接', setEditingVisible, controlsDisabled),
                   paired && status.authMode === 'oauth' && button('退出登录', () => {
