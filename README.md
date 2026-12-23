@@ -1,5 +1,7 @@
 # dshm-token-sync
 
+适配 DSH `0.3.0-rc.4`（`engines.dsh: ^0.3.0-rc.4`）。
+
 把 **dsh-cost-meter 账本**里的每日 Token 汇总同步到个人私有 GitHub 看板。
 
 - **登录**：GitHub 设备码（OAuth Device Flow），不再手动创建 PAT。
