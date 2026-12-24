@@ -174,17 +174,24 @@ border-radius:9px;text-decoration:none;color:var(--ink);font-weight:650;font-siz
                   setNotice(`看板部署完成：${number(result.files)} 个文件${result.created ? '，并新建了仓库' : ''}。`);
                 }
                 if (body?.action === 'deploy' || body?.action === 'connect') { setEditing(false); setLabel(null); }
+                if (body?.action === 'poll' && payload.status?.authMode === 'oauth') {
+                  setNotice(payload.status.hasCredential ? '登录成功，可以一键部署看板并开启同步。' : '登录成功，但凭证未保存；请点「自定义设置」重新登录。');
+                }
                 if (body?.action === 'pause') setNotice('已暂停自动同步。');
                 if (body?.action === 'resume') setNotice('已恢复自动同步。');
               } else {
                 const text = CODES[payload?.code] ?? '本机没有确认操作结果，请刷新状态后重试。';
-                if (body) { if (!quiet) setNotice(text); void call(engine); }
-                else setError(text);
+                if (body) {
+                  setNotice(text);
+                  setTimeout(() => { if (runtime.current === engine && !engine.active) void call(engine, body); }, 4_000);
+                } else setError(text);
               }
             } catch {
               if (!current()) return;
-              if (body) { if (!quiet) setNotice('本机没有返回结果，请稍后刷新状态。'); void call(engine); }
-              else setError('无法读取本机状态。');
+              if (body) {
+                setNotice('本机没有返回结果，请稍后重试。');
+                setTimeout(() => { if (runtime.current === engine && !engine.active) void call(engine, body); }, 4_000);
+              } else setError('无法读取本机状态。');
             } finally {
               clearTimeout(active.timer);
               if (current()) {
@@ -213,10 +220,22 @@ border-radius:9px;text-decoration:none;color:var(--ink);font-weight:650;font-siz
             const engine = runtime.current;
             if (!local || !oauth?.pending || !engine) return;
             const timer = setTimeout(() => {
-              void call(engine, { action: 'poll' }, true);
+              void call(engine, { action: 'poll' });
             }, Math.max(5, Math.min(30, oauth.interval ?? 5)) * 1000);
             return () => clearTimeout(timer);
           }, [local, oauth?.pending, oauth?.userCode, oauth?.interval]);
+
+          const accountTries = React.useRef(0);
+          React.useEffect(() => {
+            const engine = runtime.current;
+            if (!local || !engine) return;
+            if (status?.authMode !== 'oauth') { accountTries.current = 0; return; }
+            if (status?.account) return;
+            if (accountTries.current >= 5) return;
+            accountTries.current += 1;
+            const timer = setTimeout(() => { void call(engine); }, 2_000);
+            return () => clearTimeout(timer);
+          }, [local, status?.authMode, status?.account]);
 
           const paired = Boolean(status?.paired);
           const authMode = status?.authMode;
@@ -244,7 +263,6 @@ border-radius:9px;text-decoration:none;color:var(--ink);font-weight:650;font-siz
             if (!token && !status.hasCredential) { setNotice('请先登录 GitHub，或填写令牌。'); return; }
             void call(engine, { action: body, repository: value, deviceLabel, ...(token ? { token } : {}) });
           };
-          // One-click paths: use the suggested repo and the current device label, no form.
           const quickDeploy = () => {
             const engine = runtime.current;
             if (!local || !status || !engine || engine.active || !status.hasCredential) return;
