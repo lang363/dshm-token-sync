@@ -220,7 +220,7 @@ border-radius:9px;text-decoration:none;color:var(--ink);font-weight:650;font-siz
 
           const paired = Boolean(status?.paired);
           const authMode = status?.authMode;
-          const formOpen = status && (!paired || editing);
+          const formOpen = status && editing;
           const currentLabel = label ?? status?.deviceLabel ?? 'DSHM 设备';
           const suggestion = status?.account ? `${status.account}/dshm-token-dashboard` : '';
           const value = status?.repository ?? (repo || suggestion);
@@ -243,6 +243,19 @@ border-radius:9px;text-decoration:none;color:var(--ink);font-weight:650;font-siz
             if (!LABEL.test(deviceLabel)) { setNotice('设备名需要 1–32 个字符。'); return; }
             if (!token && !status.hasCredential) { setNotice('请先登录 GitHub，或填写令牌。'); return; }
             void call(engine, { action: body, repository: value, deviceLabel, ...(token ? { token } : {}) });
+          };
+          // One-click paths: use the suggested repo and the current device label, no form.
+          const quickDeploy = () => {
+            const engine = runtime.current;
+            if (!local || !status || !engine || engine.active || !status.hasCredential) return;
+            if (!validRepo(value)) { setNotice('请先登录 GitHub 以获取默认仓库。'); return; }
+            void call(engine, { action: 'deploy', repository: value, deviceLabel: currentLabel.trim() });
+          };
+          const quickSync = () => {
+            const engine = runtime.current;
+            if (!local || !status || !engine || engine.active) return;
+            if (!status.enabled) { setNotice('同步未启用，请先点「恢复同步」。'); return; }
+            void call(engine, { action: 'sync' });
           };
 
           return h('section', { className: 'v2' },
@@ -292,9 +305,13 @@ border-radius:9px;text-decoration:none;color:var(--ink);font-weight:650;font-siz
                       }, true)),
                     h('div', { className: 'v2-row' },
                       h('button', { type: 'submit', 'data-primary': '', disabled: disabled || (!status.hasCredential && !password.current?.value) },
-                        busy === 'deploy' || busy === 'connect' ? '正在处理…' : paired ? '保存连接' : '一键部署看板并开启'))),
+                        busy === 'deploy' || busy === 'connect' ? '正在处理…' : paired ? '保存连接' : '按填写内容部署'))),
                   h('div', { className: 'v2-row' },
-                    paired && h('button', { onClick: () => void call(runtime.current, { action: 'sync' }), disabled: disabled || !status.enabled }, '立即同步'),
+                    !paired && h('button', { 'data-primary': '', onClick: quickDeploy, disabled: disabled || !status.hasCredential || busy === 'deploy' },
+                      busy === 'deploy' ? '正在部署…' : '一键部署看板并开启同步'),
+                    !paired && h('button', { onClick: () => setEditing(true), disabled }, '自定义设置'),
+                    paired && h('button', { 'data-primary': '', onClick: quickSync, disabled: disabled || !status.enabled },
+                      busy === 'sync' ? '正在同步…' : '一键同步'),
                     paired && h('button', {
                       onClick: () => { if (password.current) password.current.value = ''; void call(runtime.current, { action: status.enabled ? 'pause' : 'resume' }); },
                       disabled,
