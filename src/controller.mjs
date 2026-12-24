@@ -40,6 +40,9 @@ export function mapError(error) {
   if (error?.code === 'DENIED') return ERROR.OAUTH_DENIED;
   if (error?.code === 'LEDGER') return ERROR.LEDGER;
   if (error?.code === 'TEMPLATE_INVALID') return ERROR.TEMPLATE;
+  if (['HTTP', 'BAD_RESPONSE', 'RESPONSE_TOO_LARGE', 'NETWORK', 'UPSTREAM', 'REDIRECT', 'CANCELLED'].includes(error?.code)) return ERROR.NETWORK;
+  if (error?.code === 'VALIDATION' || error?.code === 'PERMISSION' || error?.code === 'AUTHENTICATION') return error.code;
+  if (error?.code === 'INVALID_CONFIG' || error?.code === 'INVALID_CLIENT' || error?.code === 'BAD_BRANCH') return ERROR.STORAGE;
   if (Object.values(ERROR).includes(error?.code)) return error.code;
   if (error?.name === 'AbortError') return ERROR.NETWORK;
   return ERROR.STORAGE;
@@ -226,9 +229,9 @@ export function createController({ folder, connection, credentials, fetchImpl,
       await gh.createRepo({ signal });
       created = true;
       for (let i = 0; i < 12 && !meta; i++) {
-        signal.throwIfAborted();
-        meta = await gh.repo({ signal });
-        if (!meta) await new Promise(resolve => setTimeout(resolve, 1000));
+      signal.throwIfAborted();
+      meta = await gh.repo({ signal });
+      if (!meta) await new Promise(resolve => setTimeout(resolve, 1000));
       }
       if (!meta) throw code(ERROR.NOT_FOUND);
     }
@@ -291,8 +294,8 @@ export function createController({ folder, connection, credentials, fetchImpl,
       if (result.status === 'pending') return status();
       if (result.status === 'slow') { oauth.interval = result.interval ?? 10; return status(); }
       await credentials.set(OAUTH_REF, result.token);
-      account = await auth.account(result.token, signal);
       oauth = null;
+      void auth.account(result.token, signal).then(hit => { account = hit; }).catch(() => {});
       return status();
     }
     if (action === 'cancel') { oauth = null; return status(); }
